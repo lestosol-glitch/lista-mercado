@@ -11,6 +11,7 @@ import {
   orderBy,
   writeBatch,
   getDocs,
+  arrayUnion,
 } from "firebase/firestore";
 
 // ─── FIREBASE ─────────────────────────────────────────────────────────────────
@@ -29,8 +30,8 @@ const db = getFirestore(firebaseApp);
 // listas_v4/{id}                     → { name, createdAt }
 // listas_v4/{id}/itens/{id}          → { name, category, done, createdAt }
 // categorias_v1/{id}                 → { label, color, order, createdAt }
-// historico_v1/{id}                  → { name, items[], archivedAt }
-// catalogo_v1/{id}                   → { name, category, createdAt }  ← NOVO
+// compras_v1/{AAAA-MM-DD}            → { date, items[{ id, name, category, list }] }  ← histórico por dia
+// catalogo_v1/{id}                   → { name, category, createdAt }
 
 // ─── CATEGORIAS PADRÃO ───────────────────────────────────────────────────────
 const DEFAULT_CATEGORIES = [
@@ -50,6 +51,19 @@ const EMOJI_OPTIONS = ["🛍","🥗","🍖","🧴","🍷","🫙","🥛","🍫","
 const COLOR_OPTIONS  = ["#22c55e","#ef4444","#f59e0b","#f97316","#3b82f6","#a855f7","#06b6d4","#64748b","#a16207","#6b7280","#ec4899","#14b8a6","#84cc16","#f43f5e","#8b5cf6","#0ea5e9"];
 
 const uid = () => Math.random().toString(36).slice(2, 10);
+
+// data de hoje no fuso do aparelho, no formato AAAA-MM-DD (é o id do registro do dia)
+const todayKey = () => {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+};
+// "2026-12-29" → "Terça-feira, 29 de dezembro de 2026"
+const formatDay = (key) => {
+  const [y, m, d] = key.split("-").map(Number);
+  const s = new Date(y, m - 1, d).toLocaleDateString("pt-PT", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+  return s.charAt(0).toUpperCase() + s.slice(1);
+};
 const loadStorage = (key, def) => { try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : def; } catch { return def; } };
 const saveStorage = (key, val) => { try { localStorage.setItem(key, JSON.stringify(val)); } catch {} };
 
@@ -82,8 +96,8 @@ export default function App() {
   const [lists,      setLists]      = useState([]);
   const [itens,      setItens]      = useState({});
   const [categories, setCategories] = useState([]);
-  const [historico,  setHistorico]  = useState([]);
-  const [catalogo,   setCatalogo]   = useState([]); // ← NOVO
+  const [compras,    setCompras]    = useState([]); // histórico por dia
+  const [catalogo,   setCatalogo]   = useState([]);
   const [loading,    setLoading]    = useState(true);
 
   const [screen,   setScreen]   = useState("home");
@@ -97,6 +111,8 @@ export default function App() {
   const [showPickerModal,   setShowPickerModal]   = useState(false); // selecionar do catálogo
   const [confirmDelete,     setConfirmDelete]     = useState(null);
   const [confirmDelCat,     setConfirmDelCat]     = useState(null); // confirma excluir item catálogo
+  const [confirmFinish,     setConfirmFinish]     = useState(false); // confirma "Compra Finalizada"
+  const [confirmDelDay,     setConfirmDelDay]     = useState(null);  // confirma remover um dia do histórico
 
   // Form lista
   const [listName,   setListName]   = useState("");
@@ -148,10 +164,10 @@ export default function App() {
     });
   }, []);
 
-  // ── Firebase: histórico ───────────────────────────────────────────────────
+  // ── Firebase: histórico de compras (um registro por dia, mais recente primeiro) ──
   useEffect(() => {
-    const q = query(collection(db, "historico_v1"), orderBy("archivedAt", "desc"));
-    return onSnapshot(q, (snap) => setHistorico(snap.docs.map((d) => ({ id: d.id, ...d.data() }))));
+    const q = query(collection(db, "compras_v1"), orderBy("date", "desc"));
+    return onSnapshot(q, (snap) => setCompras(snap.docs.map((d) => ({ id: d.id, ...d.data() }))));
   }, []);
 
   // ── Firebase: catálogo ────────────────────────────────────────────────────
@@ -220,16 +236,6 @@ export default function App() {
     }
     setShowListModal(false);
   };
-  const archiveList = async (list, e) => {
-    e.stopPropagation();
-    const snap  = await getDocs(collection(db, "listas_v4", list.id, "itens"));
-    const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-    await setDoc(doc(db, "historico_v1", uid()), { name: list.name, items, archivedAt: Date.now() });
-    const batch = writeBatch(db);
-    snap.docs.forEach((d) => batch.delete(d.ref));
-    batch.delete(doc(db, "listas_v4", list.id));
-    await batch.commit();
-  };
   const deleteListPermanently = async (id) => {
     const snap  = await getDocs(collection(db, "listas_v4", id, "itens"));
     const batch = writeBatch(db);
@@ -267,6 +273,24 @@ export default function App() {
     const batch = writeBatch(db);
     activeItens.filter((i) => i.done).forEach((i) => batch.delete(doc(db, "listas_v4", activeId, "itens", i.id)));
     await batch.commit();
+  };
+
+  // ── Compra Finalizada: comprados saem da lista e entram no histórico de hoje ──
+  const finalizarCompra = async () => {
+    const comprados = activeItens.filter((i) => i.done);
+    if (comprados.length === 0) { setConfirmFinish(false); return; }
+    const date = todayKey();
+    const entries = comprados.map((i) => ({ id: uid(), name: i.name, category: i.category || "outros", list: activeList?.name || "" }));
+    const batch = writeBatch(db);
+    // arrayUnion acrescenta ao registro do dia sem apagar o que já estava lá
+    batch.set(doc(db, "compras_v1", date), { date, items: arrayUnion(...entries) }, { merge: true });
+    comprados.forEach((i) => batch.delete(doc(db, "listas_v4", activeId, "itens", i.id)));
+    await batch.commit(); // as duas coisas acontecem juntas ou nenhuma acontece
+    setConfirmFinish(false);
+  };
+  const deleteDay = async (id) => {
+    await deleteDoc(doc(db, "compras_v1", id));
+    setConfirmDelDay(null);
   };
 
   // ── Ações: catálogo ───────────────────────────────────────────────────────
@@ -338,16 +362,6 @@ export default function App() {
     await deleteDoc(doc(db, "categorias_v1", id));
   };
 
-  // ── Histórico ─────────────────────────────────────────────────────────────
-  const duplicateArchived = async (list) => {
-    const newId = uid();
-    const batch = writeBatch(db);
-    batch.set(doc(db, "listas_v4", newId), { name: list.name + " (cópia)", createdAt: Date.now() });
-    (list.items || []).forEach((item) => batch.set(doc(db, "listas_v4", newId, "itens", uid()), { name: item.name, category: item.category, done: false, createdAt: Date.now() }));
-    await batch.commit();
-    setScreen("home");
-  };
-
   // ══════════════════════════════════════════════════════════════════════════
   // RENDER
   // ══════════════════════════════════════════════════════════════════════════
@@ -395,7 +409,7 @@ export default function App() {
             <button onClick={() => setShowCatalogoModal(true)} title="Catálogo de itens" style={{ background: T.surface2, border: `1px solid ${T.border}`, borderRadius: 10, padding: "7px 10px", fontSize: 14, cursor: "pointer" }}>🗂</button>
             <button onClick={() => setScreen("categories")} title="Categorias" style={{ background: T.surface2, border: `1px solid ${T.border}`, borderRadius: 10, padding: "7px 10px", fontSize: 14, cursor: "pointer" }}>🏷</button>
             <button onClick={() => setScreen("history")} title="Histórico" style={{ background: T.surface2, border: `1px solid ${T.border}`, borderRadius: 10, padding: "7px 10px", fontSize: 14, cursor: "pointer" }}>
-              📚{historico.length > 0 ? ` ${historico.length}` : ""}
+              📚{compras.length > 0 ? ` ${compras.length}` : ""}
             </button>
           </>
         )}
@@ -447,7 +461,6 @@ export default function App() {
                     </div>
                     <div style={{ display: "flex" }} onClick={(e) => e.stopPropagation()}>
                       <button onClick={(e) => openEditList(list, e)} style={iconBtn}>✏️</button>
-                      <button onClick={(e) => archiveList(list, e)} title="Arquivar" style={iconBtn}>📦</button>
                       <button onClick={(e) => { e.stopPropagation(); setConfirmDelete(list); }} title="Excluir" style={{ ...iconBtn, color: T.danger }}>🗑</button>
                     </div>
                   </div>
@@ -517,6 +530,16 @@ export default function App() {
                 </div>
               )}
 
+              {/* Botão Compra Finalizada — só ativo se há itens comprados */}
+              {activeItens.length > 0 && (
+                <button
+                  disabled={done.length === 0}
+                  onClick={() => setConfirmFinish(true)}
+                  style={{ ...btnPrimary, flex: "none", width: "100%", marginTop: 24, marginBottom: 150, opacity: done.length === 0 ? 0.4 : 1, cursor: done.length === 0 ? "not-allowed" : "pointer" }}>
+                  ✓ Compra Finalizada{done.length > 0 ? ` (${done.length})` : ""}
+                </button>
+              )}
+
               {/* FABs da lista: catálogo + manual */}
               <div style={{ position: "fixed", bottom: 24, right: 20, display: "flex", flexDirection: "column", gap: 12, alignItems: "flex-end", zIndex: 10 }}>
                 <button onClick={openAddItem} style={{ background: T.surface, border: `1px solid ${T.border}`, borderRadius: 16, padding: "11px 18px", color: T.text, fontSize: 14, fontWeight: 600, boxShadow: "0 4px 16px rgba(0,0,0,.2)", cursor: "pointer" }}>
@@ -533,32 +556,40 @@ export default function App() {
         {/* ════ HISTÓRICO ════ */}
         {screen === "history" && (
           <>
-            {historico.length === 0 && (
+            {compras.length === 0 && (
               <div style={{ textAlign: "center", padding: "60px 20px", opacity: .5 }}>
                 <div style={{ fontSize: 52, marginBottom: 12 }}>📚</div>
-                <div style={{ fontSize: 18, fontWeight: 700, marginBottom: 6 }}>Nenhuma lista arquivada</div>
-                <div style={{ fontSize: 14, color: T.muted }}>Listas arquivadas aparecem aqui</div>
+                <div style={{ fontSize: 18, fontWeight: 700, marginBottom: 6 }}>Nenhuma compra ainda</div>
+                <div style={{ fontSize: 14, color: T.muted }}>Ao tocar em "Compra Finalizada", os itens comprados aparecem aqui</div>
               </div>
             )}
-            {historico.map((list, idx) => {
-              const total = list.items?.length || 0;
-              const done  = list.items?.filter((x) => x.done).length || 0;
+            {compras.map((dia, idx) => {
+              const itens = dia.items || [];
+              // agrupa por categoria, na ordem das categorias cadastradas
+              const grupos = [...categories, { id: "outros", label: "📦 Outros", color: "#6b7280" }]
+                .filter((c, i, arr) => arr.findIndex((x) => x.id === c.id) === i)
+                .map((cat) => ({ cat, list: itens.filter((it) => (it.category || "outros") === cat.id) }))
+                .filter((g) => g.list.length > 0);
               return (
-                <div key={list.id} style={{ ...card, animation: "fadeUp .3s ease both", animationDelay: idx * 40 + "ms" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontSize: 17, fontWeight: 700, marginBottom: 4 }}>{list.name}</div>
-                      <div style={{ fontSize: 12, color: T.muted }}>{total} itens · {done} comprados · {new Date(list.archivedAt).toLocaleDateString("pt-PT")}</div>
-                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10 }}>
-                        {(list.items || []).slice(0, 5).map((it, i) => { const cat = getCat(it.category); return <span key={i} style={{ fontSize: 11, background: cat.color + "22", color: cat.color, borderRadius: 999, padding: "2px 9px", border: `1px solid ${cat.color}44` }}>{it.name}</span>; })}
-                        {total > 5 && <span style={{ fontSize: 11, color: T.muted }}>+{total - 5} mais</span>}
+                <div key={dia.id} style={{ ...card, animation: "fadeUp .3s ease both", animationDelay: idx * 40 + "ms" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                    <div>
+                      <div style={{ fontSize: 16, fontWeight: 700 }}>{formatDay(dia.date || dia.id)}</div>
+                      <div style={{ fontSize: 12, color: T.muted }}>{itens.length} {itens.length === 1 ? "item comprado" : "itens comprados"}</div>
+                    </div>
+                    <button onClick={() => setConfirmDelDay(dia)} style={{ ...iconBtn, color: T.danger }}>🗑</button>
+                  </div>
+                  {grupos.map(({ cat, list }) => (
+                    <div key={cat.id}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "12px 0 4px" }}>
+                        <div style={{ width: 3, height: 16, background: cat.color, borderRadius: 2 }} />
+                        <span style={{ fontSize: 12, fontWeight: 700, color: cat.color }}>{cat.label}</span>
+                      </div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                        {list.map((it) => <span key={it.id} style={{ fontSize: 13, background: cat.color + "22", color: T.text, borderRadius: 999, padding: "3px 11px", border: `1px solid ${cat.color}44` }}>{it.name}</span>)}
                       </div>
                     </div>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginLeft: 12, flexShrink: 0 }}>
-                      <button onClick={() => duplicateArchived(list)} style={{ background: T.accent2 + "22", border: `1px solid ${T.accent2}44`, color: T.accent2, borderRadius: 10, padding: "6px 14px", fontSize: 13, cursor: "pointer" }}>Duplicar</button>
-                      <button onClick={() => deleteDoc(doc(db, "historico_v1", list.id))} style={{ background: T.danger + "18", border: `1px solid ${T.danger}44`, color: T.danger, borderRadius: 10, padding: "6px 14px", fontSize: 13, cursor: "pointer" }}>Remover</button>
-                    </div>
-                  </div>
+                  ))}
                 </div>
               );
             })}
@@ -815,6 +846,38 @@ export default function App() {
             <div style={{ display: "flex", gap: 10 }}>
               <button onClick={() => setConfirmDelete(null)} style={btnSecondary}>Cancelar</button>
               <button onClick={() => deleteListPermanently(confirmDelete.id)} style={btnDanger}>Excluir</button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* ══ MODAL: CONFIRMAR COMPRA FINALIZADA ══ */}
+      {confirmFinish && (
+        <Modal onClose={() => setConfirmFinish(false)} center surfaceColor={T.surface}>
+          <div style={{ padding: 24, textAlign: "center" }}>
+            <div style={{ fontSize: 42, marginBottom: 12 }}>✅</div>
+            <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 8 }}>Finalizar compra?</div>
+            <div style={{ fontSize: 14, color: T.muted, lineHeight: 1.5, marginBottom: 20 }}>
+              Os {activeItens.filter((i) => i.done).length} itens comprados saem da lista e vão para o histórico de hoje. Os pendentes continuam aqui.
+            </div>
+            <div style={{ display: "flex", gap: 10 }}>
+              <button onClick={() => setConfirmFinish(false)} style={btnSecondary}>Cancelar</button>
+              <button onClick={finalizarCompra} style={btnPrimary}>Finalizar</button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* ══ MODAL: REMOVER DIA DO HISTÓRICO ══ */}
+      {confirmDelDay && (
+        <Modal onClose={() => setConfirmDelDay(null)} center surfaceColor={T.surface}>
+          <div style={{ padding: 24, textAlign: "center" }}>
+            <div style={{ fontSize: 42, marginBottom: 12 }}>🗑</div>
+            <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 8 }}>Remover este dia?</div>
+            <div style={{ fontSize: 14, color: T.muted, lineHeight: 1.5, marginBottom: 20 }}>As compras de <strong style={{ color: T.text }}>{formatDay(confirmDelDay.date || confirmDelDay.id)}</strong> serão apagadas do histórico.</div>
+            <div style={{ display: "flex", gap: 10 }}>
+              <button onClick={() => setConfirmDelDay(null)} style={btnSecondary}>Cancelar</button>
+              <button onClick={() => deleteDay(confirmDelDay.id)} style={btnDanger}>Remover</button>
             </div>
           </div>
         </Modal>
