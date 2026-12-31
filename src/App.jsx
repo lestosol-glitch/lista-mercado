@@ -112,6 +112,8 @@ export default function App() {
   const [confirmDelete,     setConfirmDelete]     = useState(null);
   const [confirmDelCat,     setConfirmDelCat]     = useState(null); // confirma excluir item catálogo
   const [confirmFinish,     setConfirmFinish]     = useState(false); // confirma "Compra Finalizada"
+  const [finishError,     setFinishError]     = useState("");
+  const [finishing,       setFinishing]       = useState(false);
   const [confirmDelDay,     setConfirmDelDay]     = useState(null);  // confirma remover um dia do histórico
 
   // Form lista
@@ -167,7 +169,7 @@ export default function App() {
   // ── Firebase: histórico de compras (um registro por dia, mais recente primeiro) ──
   useEffect(() => {
     const q = query(collection(db, "compras_v1"), orderBy("date", "desc"));
-    return onSnapshot(q, (snap) => setCompras(snap.docs.map((d) => ({ id: d.id, ...d.data() }))));
+    return onSnapshot(q, (snap) => setCompras(snap.docs.map((d) => ({ id: d.id, ...d.data() }))), (err) => console.error("compras_v1:", err));
   }, []);
 
   // ── Firebase: catálogo ────────────────────────────────────────────────────
@@ -285,8 +287,15 @@ export default function App() {
     // arrayUnion acrescenta ao registro do dia sem apagar o que já estava lá
     batch.set(doc(db, "compras_v1", date), { date, items: arrayUnion(...entries) }, { merge: true });
     comprados.forEach((i) => batch.delete(doc(db, "listas_v4", activeId, "itens", i.id)));
-    await batch.commit(); // as duas coisas acontecem juntas ou nenhuma acontece
-    setConfirmFinish(false);
+    setFinishing(true); setFinishError("");
+    try {
+      await batch.commit(); // as duas coisas acontecem juntas ou nenhuma acontece
+      setConfirmFinish(false);
+    } catch (err) {
+      console.error("Compra Finalizada falhou:", err);
+      setFinishError((err && err.code ? err.code + " — " : "") + (err && err.message ? err.message : "erro desconhecido"));
+    }
+    setFinishing(false);
   };
   const deleteDay = async (id) => {
     await deleteDoc(doc(db, "compras_v1", id));
@@ -510,6 +519,15 @@ export default function App() {
                 </div>
               )}
 
+              {/* Compra Finalizada: só aparece quando TODOS os itens estão ticados */}
+              {activeItens.length > 0 && pending.length === 0 && (
+                <button
+                  onClick={() => { setFinishError(""); setConfirmFinish(true); }}
+                  style={{ ...btnPrimary, flex: "none", width: "100%", marginTop: 4, marginBottom: 8, padding: "16px 0", fontSize: 16 }}>
+                  ✓ Compra Finalizada ({done.length})
+                </button>
+              )}
+
               {orderedGroups.map(({ cat, items: catItems }) => (
                 <div key={cat.id} style={{ marginBottom: 4 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "16px 4px 6px" }}>
@@ -528,16 +546,6 @@ export default function App() {
                   </div>
                   {done.map((item) => <ItemRow key={item.id} item={item} />)}
                 </div>
-              )}
-
-              {/* Botão Compra Finalizada — só ativo se há itens comprados */}
-              {activeItens.length > 0 && (
-                <button
-                  disabled={done.length === 0}
-                  onClick={() => setConfirmFinish(true)}
-                  style={{ ...btnPrimary, flex: "none", width: "100%", marginTop: 24, marginBottom: 150, opacity: done.length === 0 ? 0.4 : 1, cursor: done.length === 0 ? "not-allowed" : "pointer" }}>
-                  ✓ Compra Finalizada{done.length > 0 ? ` (${done.length})` : ""}
-                </button>
               )}
 
               {/* FABs da lista: catálogo + manual */}
@@ -860,9 +868,14 @@ export default function App() {
             <div style={{ fontSize: 14, color: T.muted, lineHeight: 1.5, marginBottom: 20 }}>
               Os {activeItens.filter((i) => i.done).length} itens comprados saem da lista e vão para o histórico de hoje. Os pendentes continuam aqui.
             </div>
+            {finishError && (
+              <div style={{ fontSize: 12, color: T.danger, background: T.danger + "18", border: `1px solid ${T.danger}44`, borderRadius: 10, padding: 10, marginBottom: 14, textAlign: "left", wordBreak: "break-word" }}>
+                Não foi possível salvar. Nada foi apagado da lista.<br />{finishError}
+              </div>
+            )}
             <div style={{ display: "flex", gap: 10 }}>
               <button onClick={() => setConfirmFinish(false)} style={btnSecondary}>Cancelar</button>
-              <button onClick={finalizarCompra} style={btnPrimary}>Finalizar</button>
+              <button onClick={finalizarCompra} disabled={finishing} style={{ ...btnPrimary, opacity: finishing ? 0.6 : 1 }}>{finishing ? "Salvando..." : "Finalizar"}</button>
             </div>
           </div>
         </Modal>
